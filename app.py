@@ -7,16 +7,25 @@ Apple Wallet: requer Apple Developer (US$ 99/ano) para assinar passes.
 
 PIN da loja (carimbo/resgate): variável de ambiente LOJA_PIN.
 Padrão demo documentado: 1234 — TROCAR no Render antes de uso real.
+
+Banco (decisão de João): serviço hospedado no Render, banco durável no
+SQLite Cloud fora do Render. Com a env SQLITE_CLOUD_CONNECTION_STRING
+definida (colada por ele no painel do Render) usa o SQLite Cloud; sem
+ela, fallback SQLite local em DATABASE_PATH (dev/testes; no Render free
+é efêmero). Camada e adaptador em database.py.
 """
 import io
 import os
 import random
-import sqlite3
 import string
 from datetime import datetime, timezone
 
 import qrcode
 from flask import Flask, g, jsonify, request, send_file
+
+from database import backend_name as _backend_name
+from database import connect as _connect_database
+from database import identity as _database_identity
 
 app = Flask(__name__)
 
@@ -36,8 +45,8 @@ def cors(resp):
     origin = request.headers.get("Origin", "")
     if origin in ALLOWED_ORIGINS or origin.startswith("http://localhost") or origin.startswith("http://127.0.0.1"):
         resp.headers["Access-Control-Allow-Origin"] = origin
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
-        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, OPTIONS"
     return resp
 
 
@@ -48,8 +57,9 @@ def preflight(_):
 
 def db():
     if "db" not in g:
-        g.db = sqlite3.connect(DATABASE_PATH)
-        g.db.row_factory = sqlite3.Row
+        # SQLite Cloud se SQLITE_CLOUD_CONNECTION_STRING estiver definida;
+        # senão SQLite local (DATABASE_PATH). Linhas sempre tipo Row/dict.
+        g.db = _connect_database(os.environ.get("DATABASE_PATH", DATABASE_PATH))
         g.db.execute(
             """CREATE TABLE IF NOT EXISTS cartoes (
                 codigo TEXT PRIMARY KEY,
@@ -118,13 +128,15 @@ def buscar(codigo):
 
 
 def pin_ok(body):
-    return str(body.get("pin", "")) == LOJA_PIN
+    return str(body.get("pin", "")) == os.environ.get("LOJA_PIN", LOJA_PIN)
 
 
 @app.get("/api/health")
 def health():
     db()
-    return jsonify(ok=True, servico="fidelidade-api", banco="sqlite3")
+    # Só o nome do backend ("sqlite-cloud" ou "sqlite3-local");
+    # nenhum dado da connection string é exposto.
+    return jsonify(ok=True, servico="fidelidade-api", banco=_backend_name())
 
 
 @app.post("/api/cartoes")
@@ -382,6 +394,22 @@ def wallet_google(codigo):
     except Exception:
         return jsonify(erro="falha ao assinar o passe (verifique a chave do service account)"), 503
     return jsonify(save_url=f"https://pay.google.com/gp/v/save/{token}")
+
+
+# ---------------------------------------------------------------------------
+# Self-service (webhook Kiwify -> token de cadastro -> loja dinâmica ->
+# painel do lojista). Implementação em selfservice.py; os endpoints do
+# cartão fidelidade acima não mudam.
+# ---------------------------------------------------------------------------
+from selfservice import register_selfservice as _register_selfservice
+
+_register_selfservice(
+    app,
+    db,
+    # Chave de inicialização das tabelas: "sqlite-cloud" no cloud,
+    # caminho do arquivo no fallback local.
+    lambda: _database_identity(os.environ.get("DATABASE_PATH", DATABASE_PATH)),
+)
 
 
 if __name__ == "__main__":

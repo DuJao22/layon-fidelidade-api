@@ -3,3 +3,4 @@ gunicorn>=21.2
 qrcode[pil]>=7.4
 PyJWT>=2.8
 cryptography>=42
+sqlitecloud>=0.0.84
