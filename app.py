@@ -276,5 +276,113 @@ def wallet(codigo):
     )
 
 
+
+
+# ---------------------------------------------------------------------------
+# Google Wallet (passe nativo) — pronto para ligar, sem fingir.
+# Exige conta de emissor aprovada no Google Pay & Wallet Console +
+# service account com acesso à Google Wallet API. Sem as envs abaixo,
+# responde 503 honesto listando o que falta. Nenhuma credencial no código.
+#   GOOGLE_WALLET_ISSUER_ID            ex.: 3388000000022xxxxxx
+#   GOOGLE_WALLET_SERVICE_ACCOUNT_JSON  JSON do service account (ou base64 dele)
+#   GOOGLE_WALLET_LOJA_LOCATIONS_JSON   opcional: {"slug":[lat,lng], ...}
+#                                       (geofence: o celular mostra o passe perto da loja)
+# ---------------------------------------------------------------------------
+import base64
+import json
+import re
+import time
+
+
+def _google_wallet_config():
+    issuer = os.environ.get("GOOGLE_WALLET_ISSUER_ID", "").strip()
+    bruto = os.environ.get("GOOGLE_WALLET_SERVICE_ACCOUNT_JSON", "").strip()
+    faltando = []
+    if not issuer:
+        faltando.append("GOOGLE_WALLET_ISSUER_ID")
+    if not bruto:
+        faltando.append("GOOGLE_WALLET_SERVICE_ACCOUNT_JSON")
+    if faltando:
+        return None, faltando
+    try:
+        try:
+            conta = json.loads(bruto)
+        except json.JSONDecodeError:
+            conta = json.loads(base64.b64decode(bruto))
+        if not conta.get("client_email") or not conta.get("private_key"):
+            raise ValueError("service account sem client_email/private_key")
+    except Exception:
+        return None, ["GOOGLE_WALLET_SERVICE_ACCOUNT_JSON inválido (JSON do service account ou base64 dele)"]
+    return (issuer, conta), []
+
+
+@app.get("/api/cartoes/<codigo>/wallet/google")
+def wallet_google(codigo):
+    row = buscar(codigo)
+    if not row:
+        return jsonify(erro="cartão não encontrado"), 404
+    config, faltando = _google_wallet_config()
+    if config is None:
+        return jsonify(
+            erro="Google Wallet ainda não ativado",
+            faltando=faltando,
+            como_ativar=(
+                "Criar conta de emissor no Google Pay & Wallet Console, aguardar aprovação, "
+                "criar service account com acesso à Google Wallet API e definir as envs no Render."
+            ),
+        ), 503
+    issuer, conta = config
+    dados = serializar(row)
+    slug = re.sub(r"[^A-Za-z0-9_.-]", "-", dados["loja_slug"]) or "loja"
+    class_id = f"{issuer}.{slug}"
+    object_id = f"{issuer}.{dados['codigo']}"
+    locations = []
+    try:
+        mapa = json.loads(os.environ.get("GOOGLE_WALLET_LOJA_LOCATIONS_JSON", "{}"))
+        lat_lng = mapa.get(dados["loja_slug"])
+        if lat_lng and len(lat_lng) == 2:
+            locations = [{"latitude": float(lat_lng[0]), "longitude": float(lat_lng[1])}]
+    except Exception:
+        locations = []
+    classe = {
+        "id": class_id,
+        "issuerName": dados["loja_nome"],
+        "programName": f"Clube Fidelidade {dados['loja_nome']}",
+        "reviewStatus": "UNDER_REVIEW",
+        "locations": locations,
+    }
+    objeto = {
+        "id": object_id,
+        "classId": class_id,
+        "state": "ACTIVE",
+        "accountId": dados["codigo"],
+        "accountName": dados["nome"],
+        "loyaltyPoints": {
+            "label": "Selos",
+            "balance": {"int": dados["selos"]},
+        },
+        "barcode": {"type": "QR_CODE", "value": dados["codigo"], "alternateText": dados["codigo"]},
+        "textModulesData": [
+            {"header": "Prêmio", "body": dados["premio"], "id": "premio"},
+            {"header": "Progresso", "body": f"{dados['selos']}/{dados['meta']} selos", "id": "progresso"},
+        ],
+        "locations": locations,
+    }
+    claims = {
+        "iss": conta["client_email"],
+        "aud": "google",
+        "typ": "savetowallet",
+        "iat": int(time.time()),
+        "payload": {"loyaltyClasses": [classe], "loyaltyObjects": [objeto]},
+    }
+    try:
+        import jwt  # PyJWT
+
+        token = jwt.encode(claims, conta["private_key"], algorithm="RS256")
+    except Exception:
+        return jsonify(erro="falha ao assinar o passe (verifique a chave do service account)"), 503
+    return jsonify(save_url=f"https://pay.google.com/gp/v/save/{token}")
+
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
